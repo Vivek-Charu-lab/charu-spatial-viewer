@@ -210,7 +210,7 @@ async function imageCanvas(store,level,tile,reduction,channel) {
   ctx.putImageData(pixels,0,0);
   return canvas;
 }
-function visibleTiles(level,viewport) {
+function visibleTiles(level,viewport,reduction=1) {
   if(level.preview)return [{x:0,y:0,width:level.width,height:level.height,key:level.path}];
   const inverse=invert(level.matrix), box=emptyBounds();
   for(const x of [viewport[0],viewport[2]]) for(const y of [viewport[1],viewport[3]]) expand(box,...transform(inverse,x,y));
@@ -219,10 +219,13 @@ function visibleTiles(level,viewport) {
   const w=Math.min(side,chunks[level.dims.indexOf('x')]), h=Math.min(side,chunks[level.dims.indexOf('y')]);
   const x0=Math.max(0,Math.floor(box[0]/w)*w), y0=Math.max(0,Math.floor(box[1]/h)*h);
   const x1=Math.min(level.width,box[2]), y1=Math.min(level.height,box[3]);
-  if(Math.max(0,x1-x0)*Math.max(0,y1-y0)>32_000_000) return null;
+  // Blocks decoded in workers are reduced to the screen's resolution, so the limit counts drawn pixels.
+  const quick=fastLevel(level)&&!pool.broken;
+  if(!quick&&Math.max(0,x1-x0)*Math.max(0,y1-y0)>32_000_000) return null;
   const tiles=[];
   for(let y=y0;y<y1;y+=h) for(let x=x0;x<x1;x+=w)
     tiles.push({x,y,width:Math.min(w,level.width-x),height:Math.min(h,level.height-y),key:level.path+'/'+x+','+y});
+  if(quick&&tiles.reduce((sum,t)=>sum+t.width*t.height,0)/reduction**2>70_000_000)return null;
   return tiles;
 }
 function valueAt(col,i) {
@@ -304,11 +307,11 @@ async function readTissue(study, region) {
   function drawImage(ctx,selected,viewport,zoom,invalidate,channel) {
     if(lastImage!==selected.name){imageError='';lastImage=selected.name;}
     const level=[...selected.levels].reverse().find(l=>Math.hypot(l.matrix[0],l.matrix[1])*zoom<=1.5) || selected.levels[0];
-    const visible=visibleTiles(level,viewport);
-    if(!visible){imageError='Zoom in to view this image at its stored resolution.';return;}
-    imageError='';
     const pixelScale=Math.hypot(level.matrix[0],level.matrix[1])*zoom;
     const reduction=2**Math.min(6,Math.max(0,Math.floor(-Math.log2(pixelScale*2))));
+    const visible=visibleTiles(level,viewport,reduction);
+    if(!visible){imageError='Zoom in to view this image at its stored resolution.';return;}
+    imageError='';
     ctx.save();ctx.transform(...level.matrix);
     // Tiles nearest the middle of the view load first.
     const [mx,my]=transform(invert(level.matrix),(viewport[0]+viewport[2])/2,(viewport[1]+viewport[3])/2);
