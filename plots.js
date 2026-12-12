@@ -24,6 +24,8 @@ export function contains(ring,x,y){
   }
   return hit;
 }
+// A redraw under this many milliseconds keeps up with the pointer.
+const SMOOTH=24;
 export class Pane{
   constructor(id,paint,select){
     this.canvas=document.querySelector('#'+id+'Plot canvas');this.id=id;this.paint=paint;this.select=select;this.box=[0,0,1,1];this.mode='Pan';this.scale=1;this.center=[0,0];
@@ -47,30 +49,35 @@ export class Pane{
     }).observe(c);
   }
   world([x,y]){return [this.center[0]+(x-this.canvas.clientWidth/2)/this.scale,this.center[1]+(y-this.canvas.clientHeight/2)/this.scale*this.sign]}
+  // Cheap views are redrawn on every frame while moving, at screen (not retina) density when the
+  // full drawing is costly. Views that are still too slow follow the pointer as a stretched copy
+  // of the last drawing and are redrawn a few times a second. A sharp redraw follows when motion ends.
   beginMotion(){
-    if(!this.preview&&this.canvas.width&&this.base){
-      this.preview={center:[...this.center],scale:this.scale};
-      this.canvas.style.transformOrigin='0 0';this.canvas.style.willChange='transform';
-    }
-    clearTimeout(this.settle);this.settle=setTimeout(()=>this.endMotion(),100);
+    if(!this.moving){this.moving=true;this.motionCost=this.heavy?this.cost/3:this.cost||0}
+    clearTimeout(this.settle);this.settle=setTimeout(()=>this.endMotion(),180);
   }
-  endMotion(){clearTimeout(this.settle);this.preview=null;this.refresh()}
+  endMotion(){clearTimeout(this.settle);const was=this.moving||this.preview;this.moving=false;this.preview=null;if(was)this.refresh()}
   zoom(f,p){this.beginMotion();const before=p&&this.world(p);this.scale=Math.min(this.base*500,Math.max(this.base*.25,this.scale*f));if(p){const after=this.world(p);this.center[0]+=before[0]-after[0];this.center[1]+=before[1]-after[1]}this.refresh()}
   fit(box=this.box){this.preview=null;this.box=box;const [a,b,c,d]=box;this.center=[(a+c)/2,(b+d)/2];this.scale=this.base=.91*Math.min(this.canvas.clientWidth/Math.max(c-a,1e-6),this.canvas.clientHeight/Math.max(d-b,1e-6));this.refresh()}
   paintNow(){cancelAnimationFrame(this.frame);this.frame=0;this.render()}
   refresh(){if(!this.frame)this.frame=requestAnimationFrame(()=>{this.frame=0;this.render()})}
-  render(){const c=this.canvas,w=c.clientWidth,h=c.clientHeight,r=Math.min(devicePixelRatio||1,2);if(!w||!h)return;
-    if(this.preview){
-      const old=this.preview,ratio=this.scale/old.scale;
-      const x=w/2*(1-ratio)+(old.center[0]-this.center[0])*this.scale;
-      const y=h/2*(1-ratio)+(old.center[1]-this.center[1])*this.scale*this.sign;
-      c.style.transform='translate('+x+'px,'+y+'px) scale('+ratio+')';return;
-    }
-    c.style.transform='';c.style.willChange='';
+  render(){const c=this.canvas,w=c.clientWidth,h=c.clientHeight,full=Math.min(devicePixelRatio||1,2),r=this.moving&&this.heavy?1:full;if(!w||!h)return;
+    if(this.moving&&this.motionCost>SMOOTH){
+      const old=this.preview;
+      if(old&&performance.now()-this.painted<Math.max(120,3*this.motionCost)){
+        const ratio=this.scale/old.scale;
+        const x=w/2*(1-ratio)+(old.center[0]-this.center[0])*this.scale;
+        const y=h/2*(1-ratio)+(old.center[1]-this.center[1])*this.scale*this.sign;
+        c.style.transformOrigin='0 0';c.style.transform='translate('+x+'px,'+y+'px) scale('+ratio+')';return;
+      }
+      this.preview={center:[...this.center],scale:this.scale};
+    }else this.preview=null;
+    const began=performance.now();
+    c.style.transform='';
     if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}
     const ctx=c.getContext('2d');ctx.setTransform(r,0,0,r,0,0);ctx.clearRect(0,0,w,h);
     ctx.save();ctx.translate(w/2,h/2);ctx.scale(this.scale,this.scale*this.sign);ctx.translate(-this.center[0],-this.center[1]);const [x0,y0]=this.world([0,0]),[x1,y1]=this.world([w,h]);
-    this.paint(ctx,this.scale,[x0,Math.min(y0,y1),x1,Math.max(y0,y1)]);ctx.restore();this.overlay?.(ctx,w,h);
+    this.paint(ctx,this.scale,[x0,Math.min(y0,y1),x1,Math.max(y0,y1)]);ctx.restore();this.overlay?.(ctx,w,h);this.painted=performance.now();const cost=this.painted-began;if(this.moving)this.motionCost=cost;else{this.cost=cost;this.heavy=full>1&&cost>SMOOTH}c.dataset.r=r;c.dataset.ms=cost.toFixed(1);
     if(this.path?.length){ctx.beginPath();this.path.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.closePath();ctx.fillStyle='#30745c26';ctx.strokeStyle='#245f4c';ctx.fill();ctx.stroke()}
   }
 }
@@ -124,6 +131,17 @@ export function drawLabels(ctx,groups,pane,w,h,dark=false){
   ctx.restore();
 }
 
+// The pixel value of a CSS colour, remembered so each colour is resolved once.
+const inkPalette=new Map();let inkPen=null;
+export function inkValue(css){
+  let value=inkPalette.get(css);
+  if(value===undefined){
+    if(!inkPen){const swatch=document.createElement('canvas');swatch.width=swatch.height=1;inkPen=swatch.getContext('2d',{willReadFrequently:true})}
+    inkPen.clearRect(0,0,1,1);inkPen.fillStyle=css;inkPen.fillRect(0,0,1,1);
+    value=new Uint32Array(inkPen.getImageData(0,0,1,1).data.buffer)[0];inkPalette.set(css,value);
+  }
+  return value;
+}
 // Rasterize large point layers once per camera. One putImageData replaces per-cell canvas calls.
 export function pointRaster(ctx, bounds, scale, diameter, visit, resolution) {
   scale*=resolution??1;
@@ -131,15 +149,7 @@ export function pointRaster(ctx, bounds, scale, diameter, visit, resolution) {
   const h=Math.max(1,Math.ceil((bounds[3]-bounds[1])*scale));
   const bitmap=document.createElement('canvas');bitmap.width=w;bitmap.height=h;
   const brush=bitmap.getContext('2d'),image=brush.createImageData(w,h),pixels=new Uint32Array(image.data.buffer);
-  const palette=new Map(),swatch=document.createElement('canvas');swatch.width=swatch.height=1;
-  const color=swatch.getContext('2d',{willReadFrequently:true});
-  const ink=css=>{
-    if(!palette.has(css)){
-      color.clearRect(0,0,1,1);color.fillStyle=css;color.fillRect(0,0,1,1);
-      palette.set(css,new Uint32Array(color.getImageData(0,0,1,1).data.buffer)[0]);
-    }
-    return palette.get(css)
-  };
+  const ink=inkValue;
   const offsets=[],r=Math.max(0,Math.floor(diameter/2));
   if(resolution){
     const width=Math.max(1,Math.round(diameter*resolution)),center=(width-1)/2;
@@ -149,12 +159,22 @@ export function pointRaster(ctx, bounds, scale, diameter, visit, resolution) {
   }else{
     for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++)if(dx*dx+dy*dy<=r*r)offsets.push([dx,dy]);
   }
-  visit((x,y,css)=>{
-    const col=Math.floor((x-bounds[0])*scale),row=Math.floor((y-bounds[1])*scale);
+  // Hot loop: flat offsets, the last colour remembered, and no edge tests for dots fully inside.
+  const flat=Int32Array.from(offsets.flat()),count=flat.length,x0=bounds[0],y0=bounds[1];
+  let low=0,high=0,down=0,up=0;
+  for(let k=0;k<count;k+=2){low=Math.min(low,flat[k]);high=Math.max(high,flat[k]);down=Math.min(down,flat[k+1]);up=Math.max(up,flat[k+1])}
+  const steps=new Int32Array(count>>1);for(let k=0;k<count;k+=2)steps[k>>1]=flat[k+1]*w+flat[k];
+  let lastCss=null,value=0;
+  const stamp=(x,y,value)=>{
+    const col=Math.floor((x-x0)*scale),row=Math.floor((y-y0)*scale);
     if(!(col>=0&&col<w&&row>=0&&row<h))return;
-    const value=ink(css);
-    for(const [dx,dy] of offsets){const i=col+dx,j=row+dy;if(i>=0&&i<w&&j>=0&&j<h)pixels[j*w+i]=value}
-  });
+    if(col+low>=0&&col+high<w&&row+down>=0&&row+up<h){const at=row*w+col;for(let k=0;k<steps.length;k++)pixels[at+steps[k]]=value}
+    else for(let k=0;k<count;k+=2){const i=col+flat[k],j=row+flat[k+1];if(i>=0&&i<w&&j>=0&&j<h)pixels[j*w+i]=value}
+  };
+  const plot=(x,y,css)=>{if(css!==lastCss){value=ink(css);lastCss=css}stamp(x,y,value)};
+  // plot.raw takes a pixel value from inkValue, for callers that keep one per point.
+  plot.raw=stamp;
+  visit(plot);
   brush.putImageData(image,0,0);
   return bitmap;
 }

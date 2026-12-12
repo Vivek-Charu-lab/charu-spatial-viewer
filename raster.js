@@ -274,6 +274,9 @@ async function readTissue(study, region) {
     features.push({row,rings,bounds:b});
   }
   if (!features.length) throw Error('This region has no polygon boundaries.');
+  // Typical outline width, used to switch to dots while cells are only a few pixels wide.
+  const widths=[];for(let i=0;i<features.length;i+=Math.max(1,Math.floor(features.length/2000))){const b=features[i].bounds;widths.push(Math.max(b[2]-b[0],b[3]-b[1]))}
+  widths.sort((p,q)=>p-q);const cellSize=widths[widths.length>>1]||1;
   const missingRows=[];
   for(let i=0;i<regions.values.length;i++)if(valueAt(regions,i)===region&&!centers.has(i))missingRows.push(i);
   const fallbackCenters=new Map();
@@ -290,7 +293,7 @@ async function readTissue(study, region) {
   }
   function visibleFeatures(viewport){
     const [x0,y0,x1,y1]=gridBox(viewport);
-    if((x1-x0+1)*(y1-y0+1)>512)return features.filter(f=>overlap(viewport,f.bounds));
+    if((x1-x0+1)*(y1-y0+1)>1500)return features.filter(f=>overlap(viewport,f.bounds));
     const ids=new Set();
     for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)for(const i of grid.get(x+65*y)||[])ids.add(i);
     return [...ids].sort((a,b)=>a-b).map(i=>features[i]).filter(f=>overlap(viewport,f.bounds));
@@ -303,6 +306,9 @@ async function readTissue(study, region) {
   let pickable=[],pickCamera='';
   const keep=new Set();
   let borderCanvas=null,borderKey='',overviewBitmap,overviewKey,overviewMask,overviewColor;
+  let wideBitmap=null,wideScale=1,wideMask,wideColor;
+  let job=null,exactKey='',exactMask;const spare=[];
+  let widePending=false;
   let fillCanvas=null,fillCamera='',fillMask,fillColor,fillOpacity;
   function drawImage(ctx,selected,viewport,zoom,invalidate,channel) {
     if(lastImage!==selected.name){imageError='';lastImage=selected.name;}
@@ -353,51 +359,7 @@ async function readTissue(study, region) {
       tileBytes-=t.canvas.width*t.canvas.height*4;tiles.delete(key);
     }
     ctx.save();
-    const {a,b,c,d,e,f}=ctx.getTransform();
-    const camera=[a,b,c,d,e,f,ctx.canvas.width,ctx.canvas.height].join(',');
-    const key=camera+','+options.borderWidth+','+options.borderColor;
-    if(pickCamera!==camera){pickable=visibleFeatures(viewport);pickCamera=camera}
-    const onscreen=pickable;
-    // Arriving image tiles reuse the vector overlays from the last paint.
-    const overview=onscreen.length>16000;
-    if(overview){
-      if(overviewKey!==camera||overviewMask!==visible||overviewColor!==options.colorKey){
-        overviewBitmap=pointRaster(ctx,viewport,zoom,2,(plot)=>{
-          for(const f of onscreen){const row=f.row;
-            const x=(f.bounds[0]+f.bounds[2])/2,y=(f.bounds[1]+f.bounds[3])/2;
-            plot(x,y,row<0||visible&&!visible[row]?'#9c99a1':color(row))
-          }
-        });overviewKey=camera;overviewMask=visible;overviewColor=options.colorKey;
-      }
-      ctx.globalAlpha=options.opacity??.35;ctx.drawImage(overviewBitmap,viewport[0],viewport[1],overviewBitmap.width/zoom,overviewBitmap.height/zoom);
-      ctx.restore();options.overview?.();
-    }else{
-    if(fillCamera!==camera||fillMask!==visible||fillColor!==options.colorKey||fillOpacity!==options.opacity){
-      fillCamera=camera;fillMask=visible;fillColor=options.colorKey;fillOpacity=options.opacity;
-      fillCanvas ||= document.createElement('canvas');
-      fillCanvas.width=ctx.canvas.width;fillCanvas.height=ctx.canvas.height;
-      const fc=fillCanvas.getContext('2d');fc.setTransform(a,b,c,d,e,f);
-      for(const feature of onscreen){
-        if(feature.row<0||(visible&&!visible[feature.row]))continue;
-        fc.beginPath();trace(fc,feature.rings);fc.fillStyle=color(feature.row);fc.globalAlpha=options.opacity??.35;fc.fill('evenodd');
-      }
-    }
-    if(options.borderWidth>0&&borderKey!==key){
-      borderKey=key;
-      borderCanvas ||= document.createElement('canvas');
-      borderCanvas.width=ctx.canvas.width;borderCanvas.height=ctx.canvas.height;
-      const bc=borderCanvas.getContext('2d');bc.setTransform(a,b,c,d,e,f);
-      bc.strokeStyle=options.borderColor||'rgba(82,64,97,0.8)';bc.lineWidth=(options.borderWidth??.45)/zoom;
-      // Border pixels depend only on the camera and always include every polygon.
-      for(let i=0;i<onscreen.length;i+=128) {
-        bc.beginPath();
-        for(let j=i;j<Math.min(onscreen.length,i+128);j++)trace(bc,onscreen[j].rings);
-        bc.stroke();
-      }
-    }
-    ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.drawImage(fillCanvas,0,0);if(options.borderWidth>0&&borderCanvas)ctx.drawImage(borderCanvas,0,0);
-    ctx.restore();
-    }
+    const finish=()=>{
     if(options.showMissing&&study.spatial){
       ctx.strokeStyle='#153e67';ctx.lineWidth=1.5/zoom;
       for(const i of missingRows){if(visible&&!visible[i])continue;const x=study.spatial[2*i],y=study.spatial[2*i+1];
@@ -405,10 +367,140 @@ async function readTissue(study, region) {
     }
     options.geneOverlay?.(ctx,region,centers,viewport,zoom);
     if(options.showMissing&&fallbackCenters.size)options.missingOverlay?.(ctx,region,fallbackCenters,viewport,zoom);
+    };
+    // While the view moves over a crowded region, rescale one picture of the whole region
+    // instead of placing every cell again; the exact drawing returns when motion stops.
+    const shown=Math.max(0,Math.min(viewport[2],bounds[2])-Math.max(viewport[0],bounds[0]))*Math.max(0,Math.min(viewport[3],bounds[3])-Math.max(viewport[1],bounds[1]));
+    const expected=features.length*shown/Math.max(1e-9,(bounds[2]-bounds[0])*(bounds[3]-bounds[1]));
+    // The same picture is already as sharp as the screen when most of the region is in view.
+    const wide=4096/Math.max(bounds[2]-bounds[0],bounds[3]-bounds[1],1e-9);
+    const buildWide=()=>{
+      if(wideMask===visible&&wideColor===options.colorKey)return;
+      wideScale=wide;
+      wideBitmap=pointRaster(ctx,bounds,wideScale,4,plot=>{
+        for(const f of features){const row=f.row;plot((f.bounds[0]+f.bounds[2])/2,(f.bounds[1]+f.bounds[3])/2,row<0||visible&&!visible[row]?'#9c99a1':color(row))}
+      });wideMask=visible;wideColor=options.colorKey;
+    };
+    // Prepared while the view is still, so the first movement does not wait for it.
+    if(!options.moving&&features.length>8000&&(wideMask!==visible||wideColor!==options.colorKey)&&!widePending){
+      widePending=true;(globalThis.requestIdleCallback||setTimeout)(()=>{widePending=false;buildWide()},{timeout:1500});
+    }
+    if(expected>8000&&(options.moving||expected>16000&&wide>=zoom*.6)){
+      buildWide();
+      ctx.save();ctx.globalAlpha=options.opacity??.35;ctx.drawImage(wideBitmap,bounds[0],bounds[1],wideBitmap.width/wideScale,wideBitmap.height/wideScale);ctx.restore();
+      options.overview?.();finish();return;
+    }
+    const {a,b,c,d,e,f}=ctx.getTransform();
+    const camera=[a,b,c,d,e,f,ctx.canvas.width,ctx.canvas.height].join(',');
+    const key=camera+','+options.borderWidth+','+options.borderColor;
+    if(pickCamera!==camera){pickable=visibleFeatures(viewport);pickCamera=camera}
+    const onscreen=pickable;
+    // Arriving image tiles reuse the vector overlays from the last paint.
+    const cellPixels=cellSize*zoom;
+    const crowded=onscreen.length>16000||onscreen.length>2500&&cellPixels<5;
+    // A few thousand outlines take too long for one frame. They are shown as cell-sized discs while
+    // the view moves, and at rest the exact outlines are drawn off screen in short slices and swapped in.
+    const big=!options.exact&&!crowded&&onscreen.length>1500;
+    const want=key+'|'+options.colorKey+'|'+(options.opacity??.35);
+    if(options.moving&&job){job.cancelled=true;job=null}
+    const ready=big&&exactKey===want&&exactMask===visible;
+    const draft=big&&(options.moving||!ready);
+    if(draft&&!options.moving&&!(job&&job.key===want&&job.mask===visible)){
+      if(job)job.cancelled=true;
+      const task=job={key:want,mask:visible,cancelled:false},list=onscreen;
+      // Two spare canvases are reused between redraws so stopping does not allocate large buffers.
+      const [fill,edge]=spare.length?spare.splice(0,2):[document.createElement('canvas'),document.createElement('canvas')];
+      for(const sheet of [fill,edge]){
+        if(sheet.width!==ctx.canvas.width||sheet.height!==ctx.canvas.height){sheet.width=ctx.canvas.width;sheet.height=ctx.canvas.height}
+        else{const pen=sheet.getContext('2d');pen.setTransform(1,0,0,1,0,0);pen.clearRect(0,0,sheet.width,sheet.height)}
+      }
+      const fc=fill.getContext('2d'),bc=edge.getContext('2d');
+      fc.setTransform(a,b,c,d,e,f);bc.setTransform(a,b,c,d,e,f);fc.globalAlpha=options.opacity??.35;
+      bc.strokeStyle=options.borderColor||'rgba(82,64,97,0.8)';bc.lineWidth=(options.borderWidth??.45)/zoom;
+      let next=0;
+      const slice=()=>{
+        if(task.cancelled){if(!task.returned){task.returned=true;spare.push(fill,edge)}return}
+        const stop=performance.now()+7;
+        while(next<list.length&&performance.now()<stop){
+          const end=Math.min(list.length,next+96),shades=new Map();
+          for(let j=next;j<end;j++){
+            const feature=list[j];if(feature.row<0||(visible&&!visible[feature.row]))continue;
+            const shade=color(feature.row);
+            if(feature.rings.length>1){fc.beginPath();trace(fc,feature.rings);fc.fillStyle=shade;fc.fill('evenodd');continue}
+            let path=shades.get(shade);if(!path)shades.set(shade,path=new Path2D());
+            trace(path,feature.rings);
+          }
+          for(const [shade,path] of shades){fc.fillStyle=shade;fc.fill(path)}
+          if(options.borderWidth>0){bc.beginPath();for(let j=next;j<end;j++)trace(bc,list[j].rings);bc.stroke()}
+          next=end;
+        }
+        if(next<list.length){setTimeout(slice,0);return}
+        if(exactKey&&fillCanvas&&borderCanvas&&spare.length<2)spare.push(fillCanvas,borderCanvas);
+        fillCanvas=fill;borderCanvas=edge;exactKey=want;exactMask=visible;fillCamera='';borderKey='';job=null;invalidate?.();
+      };
+      setTimeout(slice,0);
+    }
+    const overview=crowded||draft;
+    if(overview){
+      if(overviewKey!==camera||overviewMask!==visible||overviewColor!==options.colorKey){
+        overviewBitmap=pointRaster(ctx,viewport,zoom,Math.max(2,Math.min(crowded?6:16,Math.round(cellPixels*.8))),(plot)=>{
+          for(const f of onscreen){const row=f.row;
+            const x=(f.bounds[0]+f.bounds[2])/2,y=(f.bounds[1]+f.bounds[3])/2;
+            plot(x,y,row<0||visible&&!visible[row]?'#9c99a1':color(row))
+          }
+        });overviewKey=camera;overviewMask=visible;overviewColor=options.colorKey;
+      }
+      ctx.globalAlpha=options.opacity??.35;ctx.drawImage(overviewBitmap,viewport[0],viewport[1],overviewBitmap.width/zoom,overviewBitmap.height/zoom);
+      ctx.restore();if(crowded)options.overview?.();
+    }else if(ready){
+      ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.drawImage(fillCanvas,0,0);if(options.borderWidth>0&&borderCanvas)ctx.drawImage(borderCanvas,0,0);
+      ctx.restore();
+    }else{
+    exactKey='';
+    if(fillCamera!==camera||fillMask!==visible||fillColor!==options.colorKey||fillOpacity!==options.opacity){
+      fillCamera=camera;fillMask=visible;fillColor=options.colorKey;fillOpacity=options.opacity;
+      fillCanvas ||= document.createElement('canvas');
+      const fc=fillCanvas.getContext('2d');
+      if(fillCanvas.width!==ctx.canvas.width||fillCanvas.height!==ctx.canvas.height){fillCanvas.width=ctx.canvas.width;fillCanvas.height=ctx.canvas.height}
+      else{fc.setTransform(1,0,0,1,0,0);fc.clearRect(0,0,fillCanvas.width,fillCanvas.height)}
+      fc.setTransform(a,b,c,d,e,f);fc.globalAlpha=options.opacity??.35;
+      // One fill per colour instead of one per cell; outlines with holes are filled on their own.
+      const shades=new Map();
+      for(const feature of onscreen){
+        if(feature.row<0||(visible&&!visible[feature.row]))continue;
+        const shade=color(feature.row);
+        if(feature.rings.length>1){fc.beginPath();trace(fc,feature.rings);fc.fillStyle=shade;fc.fill('evenodd');continue}
+        let batch=shades.get(shade);if(!batch)shades.set(shade,batch={path:new Path2D(),n:0});
+        trace(batch.path,feature.rings);
+        // Very large paths fill slowly, so each colour is flushed in modest batches.
+        if(++batch.n>=96){fc.fillStyle=shade;fc.fill(batch.path);shades.delete(shade)}
+      }
+      for(const [shade,batch] of shades){fc.fillStyle=shade;fc.fill(batch.path)}
+    }
+    if(options.borderWidth>0&&borderKey!==key){
+      borderKey=key;
+      borderCanvas ||= document.createElement('canvas');
+      const bc=borderCanvas.getContext('2d');
+      if(borderCanvas.width!==ctx.canvas.width||borderCanvas.height!==ctx.canvas.height){borderCanvas.width=ctx.canvas.width;borderCanvas.height=ctx.canvas.height}
+      else{bc.setTransform(1,0,0,1,0,0);bc.clearRect(0,0,borderCanvas.width,borderCanvas.height)}
+      bc.setTransform(a,b,c,d,e,f);
+      bc.strokeStyle=options.borderColor||'rgba(82,64,97,0.8)';bc.lineWidth=(options.borderWidth??.45)/zoom;
+      // Border pixels depend only on the camera and always include every polygon.
+      for(let i=0;i<onscreen.length;i+=512) {
+        bc.beginPath();
+        for(let j=i;j<Math.min(onscreen.length,i+512);j++)trace(bc,onscreen[j].rings);
+        bc.stroke();
+      }
+    }
+    ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.drawImage(fillCanvas,0,0);if(options.borderWidth>0&&borderCanvas)ctx.drawImage(borderCanvas,0,0);
+    ctx.restore();
+    }
+    finish();
   }
   function hit(x,y){
-    for(let i=pickable.length-1;i>=0;i--){
-      const f=pickable[i];
+    const near=visibleFeatures([x,y,x,y]);
+    for(let i=near.length-1;i>=0;i--){
+      const f=near[i];
       if(f.row>=0 && overlap(f.bounds,[x,y,x,y]) && f.rings.reduce((inside,ring)=>inside!==contains(ring,x,y),false))return f.row;
     }
     return -1;

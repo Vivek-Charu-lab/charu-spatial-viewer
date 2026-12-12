@@ -5,7 +5,7 @@ import {openCompanion,studyFingerprint} from './companion.js';
 import {nativePointSource} from './native-points.js';
 import {availableGeneMatrices,geneSource} from './reader.js';
 import {readMolecules} from './expression.js';
-import {Pane,extent,inside,contains,pointPicker,drawLabels,pointRaster} from './plots.js';
+import {Pane,extent,inside,contains,pointPicker,drawLabels,pointRaster,inkValue} from './plots.js';
 import {drawDemoImage} from './demo.js';
 const $=id=>document.getElementById(id), number=n=>n.toLocaleString(), palette=['#ba637b','#48988b','#e5a255','#8388be','#74a95f','#50a4c0','#bd80b1','#b89e53','#758fb6','#d77f62'];
 const option=(key,label=key)=>new Option(label,key);
@@ -150,7 +150,7 @@ function dot(ink){
   }
   return dots.get(ink)
 }
-const scatterCache=new WeakMap();
+const scatterCache=new WeakMap();const widePlans=new WeakSet();
 // While a gene is shown, cells without expression step back to a neutral grey so sparse signal stands out.
 const baseGrey=()=>dark?'#2b363b':'#d9dedb';
 // Automatic smoothing applies where cells overlap on screen: the embedding and the tissue overview. Outlines keep measured values.
@@ -175,24 +175,55 @@ function scatter(ctx,coords,scale,bounds,spatial){
   const view=geneView(spatial),under=view?$('geneBackground').value:'cells';
   const key=[...bounds,scale,diameter,resolution,dark,under].join(','),saved=scatterCache.get(coords);
   let bitmap=saved?.bitmap;
-  if(!saved||saved.key!==key||saved.mask!==mask||saved.annotation!==annotation||saved.region!==(spatial?regionMask:null)){
+  const same=saved&&saved.mask===mask&&saved.annotation===annotation&&saved.region===(spatial?regionMask:null);
+  const pane=spatial?tissue:embedding,ink=(i,pass)=>pass?(under==='grey'?baseGrey():color(i)):dark?'#39444a':'#c5ccc9';
+  // One pixel value per cell, kept until the colouring changes, so each redraw only places dots.
+  const style=[diameter,dark,under,inkKey()].join(',');
+  let inks=same&&saved.inkStyle===style?saved.inks:null;
+  if(!inks){inks=new Uint32Array(study.n);for(let i=0;i<study.n;i++)inks[i]=inkValue(ink(i,mask[i]))}
+  // While a large scatter moves, rescale one picture of all points; exact dots return at rest.
+  const makeWide=()=>{
+    const now=scatterCache.get(coords),fresh=now&&now.mask===mask&&now.annotation===annotation&&now.region===(spatial?regionMask:null);
+    let wide=fresh?now.wide:null;
+    if(!wide||wide.style!==style){
+      const box=extent(coords),fine=4096/Math.max(box[2]-box[0],box[3]-box[1],1e-9);
+      wide={style,box,fine,bitmap:pointRaster(ctx,box,fine,Math.max(1,Math.min(12,Math.round(diameter*fine/pane.base))),plot=>{
+        for(let pass=spatial||matched===study.n?1:0;pass<=1;pass++)for(let i=0;i<study.n;i++){
+          if(mask[i]!==pass||(spatial&&regionMask&&!regionMask[i])||under==='none'&&pass)continue;
+          const x=coords[2*i],y=coords[2*i+1];if(Number.isFinite(x)&&Number.isFinite(y))plot.raw(x,y,inks[i]);
+        }
+      })};
+      scatterCache.set(coords,fresh?{...now,wide,inks,inkStyle:style}:{key:'',mask,annotation,region:spatial?regionMask:null,bitmap:null,wide,inks,inkStyle:style});
+    }
+    return wide;
+  };
+  if(pane.moving&&study.n>60000){
+    const wide=makeWide();
+    ctx.drawImage(wide.bitmap,wide.box[0],wide.box[1],wide.bitmap.width/wide.fine,wide.bitmap.height/wide.fine);return;
+  }
+  // Prepared while the view is still, so the first movement does not wait for it.
+  if(study.n>60000&&!(same&&saved.wide?.style===style)&&!widePlans.has(coords)){
+    widePlans.add(coords);const planned=study;
+    (globalThis.requestIdleCallback||setTimeout)(()=>{widePlans.delete(coords);if(study===planned&&!pane.moving)makeWide()},{timeout:1500});
+  }
+  if(!same||saved.key!==key){
     bitmap=pointRaster(ctx,bounds,scale,diameter,plot=>{
       for(let pass=spatial||matched===study.n?1:0;pass<=1;pass++){
         for(let i=0;i<study.n;i++){
           if(mask[i]!==pass||(spatial&&regionMask&&!regionMask[i]))continue;
           const x=coords[2*i],y=coords[2*i+1];
           if(under==='none'&&pass)continue;
-          if(x>=bounds[0]&&x<=bounds[2]&&y>=bounds[1]&&y<=bounds[3])plot(x,y,pass?(under==='grey'?baseGrey():color(i)):dark?'#39444a':'#c5ccc9');
+          if(x>=bounds[0]&&x<=bounds[2]&&y>=bounds[1]&&y<=bounds[3])plot.raw(x,y,inks[i]);
         }
       }
     },spatial?undefined:resolution);
-    scatterCache.set(coords,{key,mask,annotation,region:spatial?regionMask:null,bitmap});
+    scatterCache.set(coords,{key,mask,annotation,region:spatial?regionMask:null,bitmap,wide:same?saved.wide:null,inks,inkStyle:style});
   }
   ctx.drawImage(bitmap,bounds[0],bounds[1],bitmap.width/(scale*resolution),bitmap.height/(scale*resolution));
 }
 const tissue=new Pane('tissue',(ctx,s,b)=>{
   if(!study)return;
-  if(layer){$('overviewInfo').hidden=true;if(gene?.regions)gene.summaries=[];if(gene?.native){gene.inView=new Map();gene.wide=false}let crowded=false;layer.draw(ctx,{overview:()=>{$('overviewInfo').hidden=false;crowded=true},bounds:b,visible:mask,color:cellInk,colorKey:inkKey(),image:groupedImages??image,opacity:gene?.native?{faint:Math.min(opacity,.18),outline:0,none:0,color:opacity}[$('txCells').value]:geneView(true)&&!overviewNow?Math.max(opacity,.9):opacity,borderWidth:gene?.native&&$('txCells').value==='none'?0:borderWidth,borderColor:dark?'rgba(226,232,236,.6)':'',geneOverlay:paintGene,missingOverlay:gene?.values?paintGene:null,showLabels:$('labelMasks').checked,showMissing:$('showMissing').checked,zoom:s},()=>{if(layer?.imageError)notice(layer.imageError);tissue.refresh()});if(layer.imageError)notice(layer.imageError);imageProgress(layer.imageLoading);if(crowded!==overviewNow){overviewNow=crowded;if(gene?.codes)tissue.refresh()}if(gene?.regions)$('pointSummary').textContent=gene.summaries.join(' · ');return}
+  if(layer){$('overviewInfo').hidden=true;if(gene?.regions)gene.summaries=[];if(gene?.native){gene.inView=new Map();gene.wide=false}let crowded=false;layer.draw(ctx,{moving:tissue.moving,exact:tissue.exporting,overview:()=>{$('overviewInfo').hidden=false;crowded=true},bounds:b,visible:mask,color:cellInk,colorKey:inkKey(),image:groupedImages??image,opacity:gene?.native?{faint:Math.min(opacity,.18),outline:0,none:0,color:opacity}[$('txCells').value]:geneView(true)&&!overviewNow?Math.max(opacity,.9):opacity,borderWidth:gene?.native&&$('txCells').value==='none'?0:borderWidth,borderColor:dark?'rgba(226,232,236,.6)':'',geneOverlay:paintGene,missingOverlay:gene?.values?paintGene:null,showLabels:$('labelMasks').checked,showMissing:$('showMissing').checked,zoom:s},()=>{if(layer?.imageError)notice(layer.imageError);tissue.refresh()});if(layer.imageError)notice(layer.imageError);imageProgress(layer.imageLoading);if(crowded!==overviewNow){overviewNow=crowded;if(gene?.codes)tissue.refresh()}if(gene?.regions)$('pointSummary').textContent=gene.summaries.join(' · ');return}
   if(demoActive){
     if(spatialVisible)drawDemoImage(ctx);
     const trace=p=>{ctx.moveTo(p[0],p[1]);for(let j=2;j<p.length;j+=2)ctx.lineTo(p[j],p[j+1]);ctx.closePath()};
@@ -277,7 +308,7 @@ function installHover(pane,spatial){
 installHover(tissue,true);installHover(embedding,false);
 function savePng(pane,label){
   if(!study)return;
-  pane.paintNow();
+  pane.exporting=true;try{pane.paintNow()}finally{pane.exporting=false}
   const c=pane.canvas,r=c.width/c.clientWidth,out=document.createElement('canvas');out.width=c.width;out.height=c.height;
   const pen=out.getContext('2d');pen.fillStyle=dark?'#0e1518':'#fff';pen.fillRect(0,0,out.width,out.height);pen.drawImage(c,0,0);
   const place=label==='tissue'?[region===ALL_LAYERS?'All regions':region?.replace(/^cell_boundaries[-_]/,''),layerSetting('Metadata value')?.value]:[$('embedding').value];
@@ -1265,7 +1296,8 @@ function paintNative(ctx,region,centers,b,s){
   const chosen=+$('dotSize').value,diameter=Math.max(1.6,Math.min(chosen,chosen*s/.22));
   const stray=opt.isolated,sig=[active.targets.map(t=>t+inkOf(t)).join(','),points.version,diameter,dark,opt.key].join('|');
   let kept=active.regions.get(region);
-  if(!kept||kept.sig!==sig||kept.scale!==s||kept.area[0]>b[0]||kept.area[1]>b[1]||kept.area[2]<b[2]||kept.area[3]<b[3]){
+  // While the view moves, the last drawing of the molecules is rescaled; it is redrawn at rest.
+  if(!kept||kept.sig!==sig||!tissue.moving&&(kept.scale!==s||kept.area[0]>b[0]||kept.area[1]>b[1]||kept.area[2]<b[2]||kept.area[3]<b[3])){
     const area=[b[0]-pad[0],b[1]-pad[1],b[2]+pad[0],b[3]+pad[1]];
     // Rarer targets are drawn last so they are not buried under abundant ones.
     const order=[...lists].sort((p,q)=>q.count-p.count);
@@ -1283,7 +1315,7 @@ function paintNative(ctx,region,centers,b,s){
   }
   if(kept.glow)ctx.drawImage(kept.glow,kept.area[0],kept.area[1],kept.area[2]-kept.area[0],kept.area[3]-kept.area[1]);
   ctx.save();ctx.globalAlpha=+opt.opacity;
-  for(const bitmap of [kept.faint,kept.rim,kept.dots])if(bitmap)ctx.drawImage(bitmap,kept.area[0],kept.area[1],bitmap.width/s,bitmap.height/s);
+  for(const bitmap of [kept.faint,kept.rim,kept.dots])if(bitmap)ctx.drawImage(bitmap,kept.area[0],kept.area[1],bitmap.width/kept.scale,bitmap.height/kept.scale);
   ctx.restore();
   active.summaries.push(label+' · '+lists.map(l=>l.name+' '+number(l.count)).join(' · ')+' molecules in view'+(missing.length?' · reading '+number(new Set(missing.map(m=>m.block)).size)+' more blocks…':'')+(points.error?' · '+points.error:''));
 }
@@ -1328,23 +1360,27 @@ function densityRaster(area,s,order,which,opt){
   return canvas;
 }
 // Wide views: one dot per cell that holds the target, stronger with more molecules.
+const countOrders=new WeakMap();
 function paintCounts(ctx,region,centers,b,s,label){
   const active=gene,ready=[],waitingFor=[],absent=[];
   for(const name of active.targets){const values=countsOf(name);values?ready.push({name,values}):values===null?absent.push(name):waitingFor.push(name)}
   const stray=$('txIsolated').value,sig=[region,ready.map(r=>r.name+inkOf(r.name)).join(','),dark,'cells',stray].join('|'),key=[...b,s].join(',');
   let kept=active.regions.get(region);
-  if(!kept||kept.sig!==sig||kept.key!==key||kept.mask!==mask){
-    const shade=(hex,level)=>'rgba('+[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)).join(',')+','+[.16,.6,.85,1][level]+')';
-    kept={sig,key,mask,dots:pointRaster(ctx,b,s,s<.03?1:2,plot=>{
+  if(!kept||kept.sig!==sig||kept.mask!==mask||!tissue.moving&&kept.key!==key){
+    const tones=new Map(),shade=(hex,level)=>{const k=hex+level;let css=tones.get(k);if(!css)tones.set(k,css='rgba('+[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)).join(',')+','+[.16,.6,.85,1][level]+')');return css};
+    kept={sig,key,mask,b:[...b],s,dots:pointRaster(ctx,b,s,s<.03?1:2,plot=>{
       for(const {name,values} of ready){
         const hex=inkOf(name);let cells=0;
-        const order=[...centers].filter(([i])=>values[i]>0).sort((p,q)=>values[p[0]]-values[q[0]]);
+        // Cells holding the target, lowest count first; kept per region so each redraw only places dots.
+        countOrders.has(values)||countOrders.set(values,new Map());const orders=countOrders.get(values);
+        if(!orders.has(region))orders.set(region,[...centers].filter(([i])=>values[i]>0).sort((p,q)=>values[p[0]]-values[q[0]]));
+        const order=orders.get(region);
         for(const [i,[x,y]] of order){const v=values[i];if(!(v>0)||!mask[i]||(v<2&&stray!=='show'))continue;if(x>=b[0]&&x<=b[2]&&y>=b[1]&&y<=b[3]){cells++;plot(x,y,shade(hex,v>=8?3:v>=4?2:v>=2||stray==='show'?1:0))}}
         active.cellsInView??=new Map();active.cellsInView.set(region+name,cells);
       }
     })};active.regions.set(region,kept);
   }
-  ctx.drawImage(kept.dots,b[0],b[1],kept.dots.width/s,kept.dots.height/s);
+  ctx.drawImage(kept.dots,kept.b[0],kept.b[1],kept.dots.width/kept.s,kept.dots.height/kept.s);
   for(const {name} of ready)active.inView.set(name,(active.inView.get(name)||0)+(active.cellsInView?.get(region+name)||0));
   active.wide=true;
   active.wideNote=stray==='show'?'Cells holding the target':'Cells with 2+ molecules';
@@ -1369,6 +1405,10 @@ function paintGene(ctx,name,coords,b,s){
     const diameter=onEmbedding?embeddingSize():overviewNow&&um>0?Math.min(chosen,Math.max(2,12/um*s)):chosen;
     const key=[...b,s,name,diameter,resolution].join(','),entry=view.rasters.get(coords);
     let bitmap=entry?.bitmap;
+    // While the view moves, the last drawing of the marker is rescaled; it is redrawn at rest.
+    if((onEmbedding?embedding:tissue).moving&&entry?.bitmap&&entry.mask===mask&&entry.regionMask===regionMask&&entry.name===name&&view.rows.length>20000){
+      ctx.drawImage(entry.bitmap,entry.b[0],entry.b[1],entry.bitmap.width/(entry.s*resolution),entry.bitmap.height/(entry.s*resolution));return;
+    }
     if(!entry||entry.key!==key||entry.mask!==mask||entry.regionMask!==regionMask){
       bitmap=pointRaster(ctx,b,s,diameter,plot=>{
         const byRow=coords instanceof Map;
@@ -1379,7 +1419,7 @@ function paintGene(ctx,name,coords,b,s){
           if(!(x>=b[0]&&x<=b[2]&&y>=b[1]&&y<=b[3]))continue;
           plot(x,y,view.colors[view.codes[i]]);
         }
-      },onEmbedding?resolution:undefined);view.rasters.set(coords,{key,mask,regionMask,bitmap})
+      },onEmbedding?resolution:undefined);view.rasters.set(coords,{key,mask,regionMask,bitmap,b:[...b],s,name})
     }
     ctx.drawImage(bitmap,b[0],b[1],bitmap.width/(s*resolution),bitmap.height/(s*resolution));
 
@@ -1494,6 +1534,7 @@ function clearCatalog(message) {
   remoteStudies.replaceChildren();
   $('studyCards').replaceChildren();
   remoteStudies.disabled = $('selectRemote').disabled = true;
+  remoteStudies.hidden = $('remoteStudiesLabel').hidden = $('selectRemote').hidden = $('remoteSkipped').hidden = true;
   $('remoteStatus').textContent = message;
 }
 
@@ -1518,18 +1559,24 @@ async function browseRepository() {
       return option(studyUrl.href, entry.name);
     });
     if (request.signal.aborted) return;
+    // Every study found in the repository is offered in one list, read fresh each time.
+    options.forEach((item, i) => {
+      const known = studyInfo[names[i]];
+      item.textContent = known ? known[0] + ' · ' + names[i] : names[i];
+      if (known) item.title = known[1];
+    });
     remoteStudies.replaceChildren(...options);
-    $('studyCards').replaceChildren(...options.map((item, i) => {
-      const card = document.createElement('button'), title = document.createElement('strong'), about = document.createElement('span');
-      card.type = 'button'; card.className = 'choice';
-      title.textContent = displayName(names[i]);
-      about.textContent = [studyInfo[names[i]]?.[1], names[i]].filter(Boolean).join(' · ');
-      card.append(title, about);
-      card.onclick = () => { remoteDialog.close(); void openPublic(item.value); };
-      return card;
-    }));
     remoteStudies.disabled = $('selectRemote').disabled = !options.length;
-    $('remoteStatus').textContent = options.length ? 'Choose a study to open.' : 'This repository contains no studies.';
+    remoteStudies.hidden = $('remoteStudiesLabel').hidden = $('selectRemote').hidden = !options.length;
+    const skipped = Array.isArray(catalog.skipped) ? catalog.skipped.filter(entry => entry?.name) : [];
+    $('remoteSkipped').hidden = !skipped.length;
+    $('remoteSkipped').querySelector('summary').textContent = skipped.length + (skipped.length === 1 ? ' folder is' : ' folders are') + ' not listed';
+    $('remoteSkipped').querySelector('ul').replaceChildren(...skipped.map(entry => {
+      const line = document.createElement('li'), name = document.createElement('strong');
+      name.textContent = String(entry.name); line.append(name, ' — ' + String(entry.reason || 'cannot be opened'));
+      return line;
+    }));
+    $('remoteStatus').textContent = options.length ? options.length + (options.length === 1 ? ' study' : ' studies') + ' available. Choose one to open.' : 'This repository contains no studies.';
   } catch (error) {
     if (!request.signal.aborted) $('remoteStatus').textContent = 'Could not load the catalog. ' + error.message;
   }
